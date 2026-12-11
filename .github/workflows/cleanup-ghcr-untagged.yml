@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Print untagged package versions without deleting them'
+        description: 'Report cleanup candidates without deleting package versions'
         required: true
         default: 'true'
         type: choice
@@ -12,13 +12,19 @@ on:
           - 'true'
           - 'false'
       package_prefix:
-        description: 'Optional package name prefix to clean instead of the default repo image packages'
+        description: 'Limit cleanup to known packages matching this prefix'
         required: false
         default: ''
+  schedule:
+    - cron: '23 3 * * 3' # Wednesdays at 03:23 UTC
 
 permissions:
   contents: read
   packages: write
+
+concurrency:
+  group: ghcr-untagged-cleanup
+  cancel-in-progress: false
 
 jobs:
   cleanup:
@@ -27,107 +33,203 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Clean untagged GHCR package versions
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore candidate history
+        uses: actions/cache/restore@v4
+        with:
+          path: .ghcr-cleanup-history.json
+          key: ghcr-cleanup-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ghcr-cleanup-v1-
+
+      - name: Check references and clean untagged package versions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           OWNER_TYPE: ${{ github.event.repository.owner.type }}
           ACTOR: ${{ github.actor }}
           REPOSITORY: ${{ github.event.repository.name }}
+          EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
           PACKAGE_PREFIX: ${{ inputs.package_prefix }}
+          ENABLE_SCHEDULED_DELETION: ${{ vars.GHCR_CLEANUP_ENABLE_SCHEDULED_DELETION }}
           ARM64_PACKAGES: superbuild-nvdia-arm-raicam
         run: |
-          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from collections import deque
+          from pathlib import Path
+          from urllib.parse import quote
 
-          if [ "$OWNER_TYPE" = "Organization" ]; then
-            api_base="/orgs/$OWNER"
-          elif [ "$OWNER" = "$ACTOR" ]; then
-            api_base="/user"
-          else
-            api_base="/users/$OWNER"
-          fi
-
-          should_clean_package() {
-            local package_name="$1"
-
-            if [ -n "$PACKAGE_PREFIX" ]; then
-              [[ "$package_name" == "$PACKAGE_PREFIX"* ]]
-              return
-            fi
-
-            if [[ "$package_name" == "$REPOSITORY/cd_"* ]]; then
-              return 0
-            fi
-
-            for arm64_package in $ARM64_PACKAGES; do
-              if [ "$package_name" = "$arm64_package" ]; then
-                return 0
-              fi
-            done
-
-            return 1
+          DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+          INDEX_TYPES = {
+              "application/vnd.oci.image.index.v1+json", # open container initiative index version
+              "application/vnd.docker.distribution.manifest.list.v2+json", # docker manifest list version
           }
+          MANIFEST_TYPES = {
+              "application/vnd.oci.image.manifest.v1+json", # open container initiative manifest version
+              "application/vnd.docker.distribution.manifest.v2+json", # docker manifest version
+          }
+          GRACE_PERIOD = 14 * 24 * 60 * 60
+          HISTORY_PATH = Path(".ghcr-cleanup-history.json")
 
-          total_packages=0
-          matched_packages=0
-          untagged_versions=0
-          deleted_versions=0
+          # General command definition with a timeout to avoid hanging on network issues or other problems.
+          def command(*args):
+              return subprocess.check_output(args, timeout=120)
 
-          while IFS= read -r package_name; do
-            total_packages=$((total_packages + 1))
+          # Inspect the raw manifest bytes for a given image reference (tag or digest).
+          def manifest_bytes(reference):
+              return command("docker", "buildx", "imagetools", "inspect", "--raw", reference)
 
-            if ! should_clean_package "$package_name"; then
-              continue
-            fi
+          # Use python hexdigest lib to compare the manifest bytes 
+          # with the digest from the Packages API.
+          def matches_digest(content, digest):
+              return any(
+                  "sha256:" + hashlib.sha256(data).hexdigest() == digest
+                  for data in (content, content.removesuffix(b"\n"))
+              )
 
-            matched_packages=$((matched_packages + 1))
-            encoded_package=$(jq -rn --arg value "$package_name" '$value|@uri')
-            versions_endpoint="$api_base/packages/container/$encoded_package/versions"
+          # List all versions of a given package from the GitHub Packages API, 
+          # returning a mapping of version IDs to (digest, tags) tuples.
+          def list_versions(endpoint):
+              rows = command("gh", "api", "--paginate", endpoint, "--jq", ".[] | @json")
+              versions = {}
+              for row in rows.splitlines():
+                  version = json.loads(row)
+                  digest = version["name"]
+                  tags = version["metadata"]["container"]["tags"]
+                  if not DIGEST.fullmatch(digest) or not isinstance(tags, list):
+                      raise ValueError(f"Unexpected GHCR version metadata for {digest!r}")
+                  versions[version["id"]] = (digest, tuple(sorted(tags)))
+              return versions
 
-            echo "Inspecting package: $package_name"
+          # Identify the set of protected digests based on the tagged versions.
+          def protected_digests(image, versions):
+              tagged = {(tag, digest) for digest, tags in versions.values() for tag in tags}
+              if not tagged:
+                  raise ValueError("No tagged versions available to verify")
+              roots = {digest for _, digest in tagged}
+              protected = set()
+              pending = deque(sorted(roots))
+              for tag, digest in sorted(tagged):
+                  if not matches_digest(manifest_bytes(f"{image}:{tag}"), digest):
+                      raise ValueError(f"Tag {tag} changed or disagrees with the Packages API")
+              while pending:
+                  digest = pending.popleft()
+                  if digest in protected:
+                      continue
+                  if not DIGEST.fullmatch(digest):
+                      raise ValueError(f"Unsupported descriptor digest {digest!r}")
+                  reference = f"{image}@{digest}"
+                  content = manifest_bytes(reference)
+                  if not matches_digest(content, digest):
+                      raise ValueError(f"Unexpected manifest digest for {reference}")
+                  manifest = json.loads(content)
+                  media_type = manifest["mediaType"]
+                  if media_type in INDEX_TYPES:
+                      pending.extend(entry["digest"] for entry in manifest["manifests"])
+                  elif media_type not in MANIFEST_TYPES:
+                      raise ValueError(f"Unsupported manifest type {media_type!r} in {reference}")
+                  if "subject" in manifest:
+                      pending.append(manifest["subject"]["digest"])
+                  protected.add(digest)
+              print(f"  Protected {len(protected)} manifests from {len(tagged)} tags", flush=True)
+              return protected
 
-            if ! untagged_version_list=$(gh api --paginate "$versions_endpoint" \
-              --jq '.[] | select(((.metadata.container.tags // []) | length) == 0) | [.id, .name] | @tsv'); then
-              echo "::warning::Failed to list versions for $package_name"
-              continue
-            fi
+          def load_history():
+              try:
+                  return json.loads(HISTORY_PATH.read_text())
+              except (FileNotFoundError, ValueError):
+                  return {}
 
-            while IFS=$'\t' read -r version_id version_name; do
-              if [ -z "$version_id" ]; then
-                continue
-              fi
+          def clean_package(package, endpoint, first_seen, now, dry_run):
+              image = f"ghcr.io/{os.environ['OWNER'].lower()}/{package}"
+              versions = list_versions(endpoint)
+              protected = protected_digests(image, versions)
+              candidates = {}
+              eligible = []
+              for version_id, (digest, tags) in versions.items():
+                  if tags or digest in protected:
+                      continue
+                  key = f"{version_id}:{digest}"
+                  timestamp = first_seen.get(key, now)
+                  candidates[key] = timestamp
+                  if now - timestamp < GRACE_PERIOD:
+                      print(f"  In grace period: {digest} (version {version_id})", flush=True)
+                      continue
+                  eligible.append(version_id)
+                  print(f"  Eligible: {digest} (version {version_id})", flush=True)
 
-              untagged_versions=$((untagged_versions + 1))
-              echo "  untagged version: id=$version_id name=$version_name"
+              print(f"  {len(eligible)} eligible, {len(candidates)} unreferenced", flush=True)
+              if not eligible or dry_run:
+                  return candidates
 
-              if [ "$DRY_RUN" = "true" ]; then
-                continue
-              fi
+              # Recheck the version snapshot before deleting anything in this package.
+              if versions != list_versions(endpoint):
+                  raise ValueError("Package changed during inspection")
+              for version_id in eligible:
+                  digest, _ = versions[version_id]
+                  current = json.loads(command("gh", "api", f"{endpoint}/{version_id}"))
+                  if current["name"] != digest or current["metadata"]["container"]["tags"]:
+                      raise ValueError(f"Version {version_id} changed during cleanup")
+                  try:
+                      command("gh", "api", "--method", "DELETE", f"{endpoint}/{version_id}")
+                  except (subprocess.SubprocessError, OSError):
+                      print(f"::warning::Failed to delete {package} version {version_id}", flush=True)
+                      continue
+                  candidates.pop(f"{version_id}:{digest}")
+                  print(f"  Deleted: {digest} (version {version_id})", flush=True)
+              return candidates
 
-              if gh api --method DELETE "$versions_endpoint/$version_id"; then
-                deleted_versions=$((deleted_versions + 1))
-              else
-                echo "::warning::Failed to delete $package_name version $version_id"
-              fi
-            done <<< "$untagged_version_list"
-          done < <(
-            {
-              find dockerfile_images -mindepth 3 -maxdepth 3 -name conf_build.ini \
-                -printf '%h\n' | while IFS= read -r image_dir; do
-                  echo "$REPOSITORY/cd_$(basename "$image_dir")"
-                done
-              for arm64_package in $ARM64_PACKAGES; do
-                echo "$arm64_package"
-              done
-            } | sort -u
-          )
+          owner = os.environ["OWNER"]
+          if os.environ["OWNER_TYPE"] == "Organization":
+              api_base = f"/orgs/{owner}"
+          elif owner.lower() == os.environ["ACTOR"].lower():
+              api_base = "/user"
+          else:
+              api_base = f"/users/{owner}"
 
-          echo "Packages inspected: $total_packages"
-          echo "Packages matched: $matched_packages"
-          echo "Untagged versions found: $untagged_versions"
-          echo "Untagged versions deleted: $deleted_versions"
+          repository = os.environ["REPOSITORY"]
+          packages = {
+              f"{repository}/cd_{config.parent.name}"
+              for config in Path("dockerfile_images").glob("*/*/conf_build.ini")
+          }
+          packages.update(os.environ["ARM64_PACKAGES"].split())
+          prefix = os.environ["PACKAGE_PREFIX"]
+          if os.environ["EVENT_NAME"] == "schedule":
+              dry_run = os.environ["ENABLE_SCHEDULED_DELETION"] != "true"
+          else:
+              dry_run = os.environ["DRY_RUN"] != "false"
+          print(f"Dry run: {dry_run}", flush=True)
 
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "Dry run only. Re-run with dry_run=false to delete these untagged versions."
-          fi
+          history = load_history()
+          now = int(time.time())
+          for package in sorted(packages):
+              if not package.startswith(prefix):
+                  continue
+              print(f"Inspecting package: {package}", flush=True)
+              endpoint = f"{api_base}/packages/container/{quote(package, safe='')}/versions"
+              first_seen = history.pop(package, {})
+              try:
+                  history[package] = clean_package(package, endpoint, first_seen, now, dry_run)
+              except (subprocess.SubprocessError, OSError, TypeError, ValueError, KeyError) as error:
+                  print(f"::warning::Skipping cleanup for {package}: {error}", flush=True)
+
+          HISTORY_PATH.write_text(json.dumps(history, sort_keys=True) + "\n")
+          PY
+
+      - name: Save candidate history
+        uses: actions/cache/save@v4
+        with:
+          path: .ghcr-cleanup-history.json
+          key: ghcr-cleanup-v1-${{ github.run_id }}-${{ github.run_attempt }}
